@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 880" role="img" aria-labelledby="title desc">
+  <title id="title">Bitcoin traffic lab: control, traffic capture and labels</title>
+  <desc id="desc">The host controller deploys five Bitcoin Core nodes and background applications through Warnet and Helm. Bitcoin peers have a sparse topology. All applications share a bridge; tcpdump records mixed traffic. Core logs and connection metadata supply labels separately from passive model inputs.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10z" fill="#52657c"/></marker>
+    <style>
+      text{font-family:system-ui,sans-serif;fill:#172b42;font-size:17px}
+      .heading{font-size:21px;font-weight:700}.small{font-size:14px}.label{font-weight:600}
+      .box{stroke:#9aabbe;stroke-width:1.5;rx:14}.wire{fill:none;stroke:#52657c;stroke-width:2;marker-end:url(#arrow)}
+      .control{stroke-dasharray:7 6}.peer{stroke:#537390;stroke-width:2;fill:none}
+    </style>
+  </defs>
+  <rect width="1100" height="880" rx="18" fill="#f8fafc"/>
+  <text x="550" y="36" text-anchor="middle" class="heading">A local, controlled network — two separate evidence paths</text>
+  <rect x="320" y="58" width="460" height="68" class="box" fill="#e8edf7"/>
+  <text x="550" y="86" text-anchor="middle" class="label">Controller: simulation.py + workload.py</text>
+  <text x="550" y="109" text-anchor="middle" class="small">Warnet / Helm deployment · Bitcoin Core RPC workload</text>
+  <path d="M365 126 V147 H265 V171" class="wire control"/>
+  <path d="M735 126 V147 H815 V171" class="wire control"/>
+
+  <rect x="30" y="175" width="500" height="250" class="box" fill="#edf7f2"/>
+  <text x="52" y="205" class="heading">Bitcoin Core · regtest</text>
+  <path d="M115 265 H275 H435 M275 265 V351 M435 265 L275 351 M435 265 V351" class="peer"/>
+  <g fill="#fff" stroke="#87ac9a">
+    <rect x="60" y="235" width="110" height="59" rx="9"/>
+    <rect x="220" y="235" width="110" height="59" rx="9"/>
+    <rect x="380" y="235" width="110" height="59" rx="9"/>
+    <rect x="220" y="325" width="110" height="59" rx="9"/>
+    <rect x="380" y="325" width="110" height="59" rx="9"/>
+  </g>
+  <text x="115" y="258" text-anchor="middle" class="label">Node 1</text>
+  <text x="115" y="281" text-anchor="middle" class="small">miner / warm</text>
+  <text x="275" y="258" text-anchor="middle" class="label">Node 2</text>
+  <text x="275" y="281" text-anchor="middle" class="small">preloaded</text>
+  <text x="435" y="258" text-anchor="middle" class="label">Node 3</text>
+  <text x="435" y="281" text-anchor="middle" class="small">preloaded</text>
+  <text x="275" y="348" text-anchor="middle" class="label">Node 4</text>
+  <text x="275" y="371" text-anchor="middle" class="small">cold / IBD</text>
+  <text x="435" y="348" text-anchor="middle" class="label">Node 5</text>
+  <text x="435" y="371" text-anchor="middle" class="small">cold / IBD</text>
+  <text x="52" y="408" class="small">Initial links shown; additional transient peers vary.</text>
+
+  <rect x="550" y="175" width="520" height="250" class="box" fill="#edf3fc"/>
+  <text x="572" y="205" class="heading">Background applications · separate pods</text>
+  <text x="572" y="241">HTTP / TLS clients ↔ servers</text>
+  <text x="572" y="275">Private Tor directory + relays + client → HTTP</text>
+  <text x="572" y="309">libtorrent peers ↔ seed</text>
+  <text x="572" y="343">Synthetic UDP streaming client ↔ server</text>
+  <text x="572" y="377">obfs4-shaped TCP clients ↔ synthetic server</text>
+  <text x="572" y="408" class="small">Chart scripts and manifests: deploy/noise/</text>
+
+  <path d="M280 425 V455 M810 425 V455" class="peer"/>
+  <rect x="30" y="450" width="1040" height="57" class="box" fill="#fff4dc"/>
+  <text x="550" y="474" text-anchor="middle" class="label">Latest profile: netem egress delay + jitter on every application pod</text>
+  <text x="550" y="496" text-anchor="middle" class="small">Same parameter distribution for Bitcoin and background traffic · no configured bandwidth cap</text>
+  <path d="M280 507 V535 M810 507 V535" class="wire"/>
+  <rect x="30" y="540" width="1040" height="57" class="box" fill="#e3eaf3"/>
+  <text x="550" y="575" text-anchor="middle" class="heading">Shared cluster bridge · mixed TCP / UDP traffic</text>
+
+  <path d="M260 597 V629" class="wire"/>
+  <rect x="40" y="635" width="450" height="73" class="box" fill="#fff"/>
+  <text x="265" y="664" text-anchor="middle" class="label">tcpdump sniffer → full-network PCAP</text>
+  <text x="265" y="689" text-anchor="middle" class="small">No Bitcoin-port filter · no preliminary detector</text>
+  <path d="M30 310 H16 V617 H835 V629" class="wire control"/>
+  <rect x="610" y="635" width="450" height="73" class="box" fill="#fff"/>
+  <text x="835" y="664" text-anchor="middle" class="label">Core logs + connection / lab metadata</text>
+  <text x="835" y="689" text-anchor="middle" class="small">Ground truth only · excluded from model inputs</text>
+
+  <path d="M265 708 V745 H385 V765" class="wire"/>
+  <path d="M835 708 V745 H715 V765" class="wire control"/>
+  <rect x="250" y="771" width="600" height="65" class="box" fill="#edf7f2"/>
+  <text x="550" y="799" text-anchor="middle" class="label">ML pipeline: passive features → predictions ↔ labels</text>
+  <text x="550" y="822" text-anchor="middle" class="small">Solid path: observed traffic / features · dashed path: control or ground truth</text>
+  <text x="550" y="862" text-anchor="middle" class="small">Schematic of the mixed-start workload; the bridge observes traffic, it does not create a Bitcoin full mesh.</text>
+</svg>

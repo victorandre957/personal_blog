@@ -27,7 +27,7 @@ td {
 
 BIP324 encrypts Bitcoin P2P v2 messages and their internal length field. A passive observer cannot read the message type, but can still measure TCP/IP headers, payload sizes, timing, direction, endpoints, and connection behavior. This experiment asks how much those signals reveal without decrypting traffic or operating another Bitcoin node as an observer.
 
-A [follow-up experiment](@/posts/bip324-traffic-ml-analysis.md) trains one multiclass model on mixed PCAPs and reports the final results of the controlled campaign on held-out captures.
+A [follow-up investigation](@/posts/bip324-traffic-ml-analysis.md) tests XGBoost and a temporal CNN on mixed PCAPs, then checks how changing the lab's network conditions affects identification.
 
 I use two separate projects:
 

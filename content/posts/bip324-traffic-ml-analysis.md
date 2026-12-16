@@ -1,96 +1,85 @@
 +++
-title = "Identifying BIP324 Traffic: Final Analysis of a Controlled ML Experiment"
+title = "Bitcoin P2P traffic analysis with ML"
 date = 2026-10-14
-updated = 2026-11-25
+updated = 2026-12-15
 aliases = ["/posts/bip324-traffic-ml-v2-preliminary-results/"]
-description = "XGBoost and CNN identify Bitcoin traffic without IPs or ports. Final lab results compare activity classification, false alarms, feature dependence and recognition without the connection opening."
+description = "A follow-up to my passive BIP324 analysis, using XGBoost and a temporal CNN to classify Bitcoin traffic and test how the results depend on the lab."
 [taxonomies]
 tags = ["bitcoin", "bip324", "traffic-analysis", "machine-learning", "warnet"]
 +++
 
-BIP324 encrypts P2P messages, while packet sizes, timing and direction remain observable. Building on my [earlier passive analysis](@/posts/bip324-passive-traffic-analysis-and-randomized-ports.md), this experiment asks whether those measurements can identify **Bitcoin connections and their activities in a full-network PCAP**.
+In my [previous post](@/posts/bip324-passive-traffic-analysis-and-randomized-ports.md), I used packet sizes, direction and timing to look for handshakes, transaction relay and block transfers in BIP324 connections. That experiment started from [0xB10C's proposal to investigate passive detection of encrypted Bitcoin traffic](https://github.com/0xB10C/project-ideas/issues/12).
 
-**Throughout this article, “Bitcoin traffic” means traffic using BIP324. Legacy v1 is outside the positive target and grouped under `other`.**
+The rules found the five Bitcoin handshakes in the Warnet sample, along with one false positive from the obfs4-shaped generator. Identifying requests and blocks was less reliable.
 
-I compare **XGBoost** and a **temporal CNN**. Both identify all Bitcoin connections in the combined test, with some false alarms. Useful activity classification also survives removing the observed opening. This is the final analysis of the current lab campaign.
+In the [bnoc discussion](https://bnoc.xyz/t/passive-traffic-analysis-of-bitcoin-p2p-v2/161/2), dutenrapha suggested training a classifier on the measurements I was already extracting. He also suggested varying network conditions and including background traffic that could be confused with Bitcoin.
 
-## Collection and ground truth
+I tried XGBoost and a temporal CNN, using Core logs to label the traffic. Besides recognizing Bitcoin connections, I wanted to distinguish activities such as `inv`, `getdata`, `tx` and block transfers. I then tested whether the models needed to see the handshake to classify later traffic, and whether the results held when I changed the lab's latency settings.
 
-The [Warnet lab](https://github.com/victorandre957/bip324-traffic-lab) runs Bitcoin Core beside HTTP, HTTPS, Tor, obfs4-shaped, BitTorrent and UDP traffic. A bridge sniffer records the mixed network. The dataset combines accelerated and mainnet-like block timing, initial synchronization, and activity on established connections. Every profile uses **regtest**.
+The Bitcoin target throughout this post is BIP324. Legacy v1 is grouped under `other`.
 
-The combined dataset covers three node scenarios:
+## The lab
 
-- **Miners:** generate new regtest blocks on the configured schedule and propagate them to peers.
-- **New nodes:** join with an empty chain and perform initial block download (IBD). Observing this synchronization includes the concentrated block traffic needed to catch up.
-- **Already synchronized nodes:** represent established nodes using a chain preloaded before P2P communication. They exchange transactions, `inv` and `getdata`, and relay new blocks without an initial burst from downloading the existing chain.
+The [lab](https://github.com/victorandre957/bip324-traffic-lab) runs five Bitcoin Core nodes on regtest. A Python controller uses RPC to prepare wallets, send transactions, mine blocks and manage peers. Warnet deploys the nodes into Kubernetes, alongside HTTP/TLS, private Tor, libtorrent and synthetic background generators. A sniffer on the cluster bridge records the mixed traffic.
 
-These scenarios describe the collection design, not classes supplied to the model. A miner can also be a preloaded node. Their traffic is combined with the background applications above; **node roles, chain state and IBD status never enter the feature vector**.
+The workloads cover a miner, new nodes performing IBD, and nodes preloaded with the chain before peering. In the mixed-start setup, nodes 1–3 start with the chain and nodes 4–5 catch up. The initial links are `1–2`, `2–3`, `4–2`, `4–3` and `5–3`; additional connections open and close during recording.
 
-The established-connection workload includes nodes with a preloaded chain, transactions throughout the measurement, and deliberate historical full-block transfers after the opening. Its new-block intervals are 120–180 seconds. Historical transfers ensure late full-block examples; their frequency is a controlled workload, rather than an estimate of mainnet relay rates. Keeping the older IBD cases covers another behavior that occurs in real networks.
+| Background traffic | Implementation |
+| --- | --- |
+| HTTP / HTTPS | Python HTTP/1.1 clients and servers, with uploads, downloads and persistent connections; TLS for HTTPS. |
+| Tor | Private directory authority, relays and a client making HTTP requests through circuits. |
+| BitTorrent | libtorrent peers downloading a generated payload. |
+| UDP streaming | Synthetic datagrams with variable sizes and session durations. |
+| obfs4-shaped TCP | Synthetic TCP workload inspired by obfs4. |
 
-The [ML pipeline](https://github.com/victorandre957/bip324-traffic-ml) separates PCAP extraction, labeling and training. It groups supported TCP/UDP traffic into bidirectional flows, then extracts nonempty **250 ms payload windows**, without a Bitcoin-port filter or a preliminary Bitcoin detector. Payload-free flows do not produce activity targets.
+Transactions, new blocks and requests for historical full blocks occur throughout the capture. I added the historical requests to obtain full-block examples on established connections, beyond the traffic concentrated around IBD. Their frequency is part of the workload design.
 
-Core logs and lab metadata supply ground truth **only**. The multiclass targets are:
+For the implementation, `src/bip324_traffic_lab/workload.py` drives Bitcoin activity and `preloaded_chain.py` handles chain loading and historical requests. The background applications live in `deploy/noise/scripts/`, with their pods and services in `deploy/noise/templates/`. `simulation.py` coordinates deployment, capture and validation; the sniffer chart is in `deploy/capture/`.
 
-- **`other`:** background applications and traffic outside the scope of this analysis.
-- **`handshake`:** the opening Bitcoin transport exchange.
-- **`inv`:** announcement of transaction or block identifiers.
-- **`getdata`:** a request for an object, such as a transaction or block.
-- **`tx`:** transaction transfer, including matched `inv` → `getdata` → `tx` sequences.
-- **`block`:** full block transfer.
-- **`cmpctblock`:** compact block transfer for reconstruction using transactions already available to the receiver.
-- **Unclassified Bitcoin (`bitcoin_v2_other`):** logs/connection metadata establish that the flow carries Bitcoin traffic, but the pipeline assigns none of the specific activity labels to this window. This is a dataset category, not a Bitcoin message type.
+## How the capture becomes training data
 
-Labels are approximate endpoint/time matches to logs, not decrypted packet-level truth. Ambiguous activities are excluded as activity targets, but can provide context and enter Bitcoin-versus-other evaluation when their transport is known. A message can span several windows; a window can contain several messages. These are activity classifications, not message decoding.
+The [ML project](https://github.com/victorandre957/bip324-traffic-ml) reads the PCAP, builds the inputs and attaches labels from Core logs and connection records:
 
-The unclassified Bitcoin category can contain commands outside the selected activities, such as `ping`, `pong` or `headers`, and windows not matched to a specific logged event. An event is associated with a nearby window; this does not label every window spanned by its message. **Unclassified Bitcoin is still known Bitcoin traffic; its activity label does not establish the presence or absence of `getdata`.** Conflicting specific labels normally produce `ambiguous`, a separate category. These labels train the activity classifier; they are never inputs.
+1. Read the full mixed PCAP, without a Bitcoin-port filter or a preliminary Bitcoin detector.
+2. Group supported TCP/UDP packets into bidirectional flows. IPs and ports establish which packets belong together; a new TCP session is distinguished when endpoint pairs are reused.
+3. Build nonempty **250 ms payload windows**, with size, direction, timing and flow-context measurements. Payload-free flows do not produce activity targets.
+4. Match the observations with Core logs and connection records to assign labels. Train on one group of captures and test on another.
 
-## Exactly what enters the models
+A message can span several windows, and a window can contain several messages. Windows with conflicting activity labels are generally **ambiguous**. I exclude them from single-activity training and scoring, but keep them in the Bitcoin-versus-background evaluation when the transport is known. Labels come from matching log events to flows and timestamps, with the resulting uncertainty.
 
-The [feature builder](https://github.com/victorandre957/bip324-traffic-ml/blob/main/src/bip324_traffic_ml/features.py) selects **34 numeric inputs**:
+The model can predict `handshake`, `inv` (object announcements), `getdata` (object requests), `tx` (transaction transfers), `block` (full blocks), and `cmpctblock` (compact blocks). **Unclassified Bitcoin** covers windows from a known Bitcoin connection where I could not assign one of those activities. That may come from other commands or from gaps in log matching. Background traffic is labeled `other`.
 
-- **Window sizes and counts (7):** payload bytes and packet counts in each direction, their totals, and byte-direction imbalance.
-- **Burst timing (6):** duration, byte rate and gap since the preceding payload activity, measured separately in each direction.
-- **Neighboring windows (8):** payload bytes 1, 2 and 4 observed nonempty windows before and after the target; bytes and packets in the previous four.
-- **Observed connection age (4):** seconds since the first observed packet, plus flags for age below 1 second, 1–5 seconds and at least 5 seconds. Their code names include `phase_handshake`, but they are time bins, not known handshake labels.
-- **Opening exchange (5):** first payload size and initial sending-turn size in each direction, plus entropy of early captured bytes.
-- **Whole-flow statistics (3):** completed duration, total packet count and payload-carrying packet count.
+### Model inputs
+
+Both models use the same **34 inputs**.
+
+- **Window sizes and counts (7):** payload bytes and packet counts by direction, totals and byte-direction imbalance.
+- **Burst timing (6):** duration, byte rate and preceding gap in each direction.
+- **Neighboring windows (8):** payload bytes at offsets 1, 2 and 4 before/after the target, plus bytes and packets in the previous four observed windows.
+- **Observed connection age (4):** seconds since the first observed packet and flags for ages below 1 second, 1–5 seconds and at least 5 seconds. Names such as `phase_handshake` are age bins, not ground-truth handshake labels.
+- **Opening exchange (5):** first payload and initial sending-turn size in each direction, and entropy of early captured bytes.
+- **Whole-flow statistics (3):** completed duration, total packets and payload-carrying packets.
 - **Transport (1):** TCP versus UDP.
 
-These seven groups cover all 34 inputs used by both models. Direction A → B or B → A distinguishes the two endpoints within a flow; it does not identify a particular node or its role. The activity names listed above are prediction targets, not additional inputs.
+**IPs and ports group packets into flows, but their values are excluded from the model inputs.** Flow IDs, node roles, chain state, logs and background-family labels are also excluded. A/B identifies the two directions within a flow.
 
-**IPs and ports never enter either model.** They group packets into flows and help associate ground truth. Flow IDs, node identities/roles, Core logs, IP maps and noise-family labels are also excluded as inputs, avoiding direct endpoint or lab-identity shortcuts. Raw payload bytes and heuristic detector outputs are excluded; only the early entropy summary is retained.
+PCAP timestamps provide relative ages, gaps and durations. Absolute timestamps, raw payload bytes and the heuristic detector outputs are excluded. The models also receive no previous prediction that a flow is Bitcoin. The early entropy summary is the only input derived from byte contents.
 
-My [port-randomization PR](https://github.com/victorandre957/bitcoin/pull/2), discussed in the [earlier analysis](@/posts/bip324-passive-traffic-analysis-and-randomized-ports.md), removes a useful shortcut for observers: selecting likely Bitcoin connections by a known default port, even without ML. In a separate model-input test, randomizing port metadata left every prediction unchanged for both XGBoost and CNN. IPs and ports still separate packets into flows, but their values are excluded from the models. **This check is separate from the results presented below and is not pooled into their metrics.** It tests port-value invariance, rather than a new capture of the PR running on the network. Changing ports alone therefore does not remove the size, timing and direction patterns used here.
+XGBoost classifies each row with 400 boosting rounds and maximum tree depth 5. The CNN uses the target plus up to four adjacent time buckets on each side within the same flow. It trained for 32 epochs with batches of 1,024.
 
-**Absolute timestamps do not enter the models.** PCAP timestamps are used to derive relative age, intervals, durations, rates and ordering. This distinction matters: the models see how traffic evolves, not the calendar date or time of day. The dependence on elapsed time is measured below.
+This is offline classification. Future-window inputs and completed-flow totals require the capture to be available. The later sequential test uses a reduced input set available at prediction time.
 
-[XGBoost](https://github.com/victorandre957/bip324-traffic-ml/blob/main/src/bip324_traffic_ml/training/xgboost.py) classifies each feature row using 400 boosting rounds (3,200 trees across eight classes), with maximum depth 5. The [CNN](https://github.com/victorandre957/bip324-traffic-ml/blob/main/src/bip324_traffic_ml/training/temporal.py) processes the target plus up to four adjacent 250 ms buckets on each side within the same flow; it trains for 32 epochs with batches of 1,024. Both use the opening features. Neither requires a previous handshake prediction, and the CNN does not retain hidden state between predictions.
+## Results on the earlier mixed workload
 
-Future-window features and completed-flow statistics make this an **offline PCAP analysis**, rather than a demonstrated real-time detector. Class weights and CNN normalization use training data only.
+For the earlier mixed workload, I trained on **451,044 flows** and tested on **114,511 different flows**, for 565,555 flows contributing activity labels. They produced 2,415,768 training windows and 602,004 test windows. I kept complete captures together when making that split.
 
-## Final mixed-data results
-
-Whole lab runs are held out, so windows from a test run never enter training. The test includes both older profiles and the established-connection workload. Hyperparameters and epoch counts are fixed before evaluating this update.
-
-| Partition | Activity-labeled windows | Flows contributing targets |
-| --- | ---: | ---: |
-| Training | 2,415,768 | 451,044 |
-| Test | 602,004 | 114,511 |
-
-Together, **565,555 flows** contribute activity targets. The tables below report the combined held-out test, not training performance.
-
-### Reading the scores
-
-I use **identification score (F1)** for each activity. Precision measures how often a predicted activity is correct; recall measures how much of the true activity is found. F1 is their harmonic mean, from 0 to 1. **A score of 0.8 does not mean 80% of examples were classified correctly.** The **mean class score (macro F1)** gives every class equal weight, preventing abundant `other` windows from dominating the summary.
+The **identification score** below is F1, combining precision and recall on a 0–1 scale. Macro F1 averages the class scores equally, so the volume of background traffic cannot dominate that summary.
 
 | Metric | XGBoost | CNN |
 | --- | ---: | ---: |
 | Activity-window accuracy | 98.52% | 98.88% |
 | Mean class score (macro F1) | 0.787 | 0.811 |
 | Mean class recall (balanced accuracy) | 0.848 | 0.878 |
-
-`other` accounts for 92.8% of these windows, so overall accuracy alone would hide important errors:
 
 | Activity | Test windows | XGBoost identification score | CNN identification score |
 | --- | ---: | ---: | ---: |
@@ -103,25 +92,7 @@ I use **identification score (F1)** for each activity. Precision measures how of
 | Unclassified Bitcoin | 11,945 | 0.611 | 0.735 |
 | `other` | 558,480 | 0.99990 | 0.99983 |
 
-### Why is `getdata` harder to distinguish?
-
-The main confusion is **inside Bitcoin traffic**, especially with the unclassified Bitcoin category. XGBoost correctly calls 866 of the 1,295 labeled `getdata` windows; the CNN calls 953. However, they also predict `getdata` for 1,603 and 1,827 windows labeled unclassified Bitcoin. These count as errors against the dataset labels, but do not prove that every such window lacked a request. The measured precision is low; the contribution of incomplete labeling has not been quantified.
-
-`getdata` is a request: a successful response carries the requested transaction or block, rather than another `getdata`. [Core processes queued transaction requests in batches, but at most one block item per processing call](https://github.com/bitcoin/bitcoin/blob/master/src/net_processing.cpp). This is a per-peer queue, not a single outstanding request for the whole node. Transaction requests can be ignored when that peer has no transaction-relay state, including block-relay-only connections. These rules make response patterns conditional, but we have not established missing responses as the cause of the low score. Our `getdata` label comes from its own logged event and does not require a successful response.
-
-Several factors plausibly contribute:
-
-- **Similar wire lengths:** [`inv` and `getdata` use the same inventory-list payload format](https://developer.bitcoin.org/reference/p2p_networking.html#getdata). Equal-sized lists can have equal lengths; the message-type distinction is encrypted by BIP324.
-- **Request/response aggregation:** a short request can share a 250 ms window with a much larger response. Packet segmentation and coalescing also prevent treating a window as an isolated request.
-- **Approximate labels:** matching logs to windows can leave specific activities unpaired. Windows containing multiple labeled activities can become ambiguous, while a full-block transfer takes priority over its co-occurring request.
-
-These explanations fit the representation and confusion matrix; the experiment does not isolate how much each contributes. In particular, the scores do not show that `getdata` is usually mistaken for background traffic.
-
-The mixture also preserves coverage across workloads. On the older test, training only on the new workload gives zero full-block identification score for both models; mixed training gives 0.719/0.778. On the new test, the mixed models score 0.883/0.879 for full blocks. Data quantity, traffic profiles and pipeline revisions change together, so this comparison does not isolate IBD as the sole cause.
-
-### Bitcoin versus background traffic
-
-The same multiclass predictions can be mapped to Bitcoin versus `other`, without a second binary model. Including 33,779 ambiguous-activity windows with known transport gives **635,783 test windows across 114,511 flows**. Connection results use a majority vote across their scored windows; ties count as Bitcoin.
+Collapsing the activity predictions to Bitcoin versus `other` gives the following detection counts.
 
 | Detection result, complete test | XGBoost | CNN |
 | --- | ---: | ---: |
@@ -131,37 +102,15 @@ The same multiclass predictions can be mapped to Bitcoin versus `other`, without
 | Background windows incorrectly called Bitcoin | 95 / 558,480 | 177 / 558,480 |
 | Precision of Bitcoin connection predictions | 0.994 | 0.957 |
 
-Thus both have **100% Bitcoin-connection recall in this test**, while neither perfectly separates Bitcoin from background connections. Individual windows still produce errors. Most false-positive windows are obfs4-shaped, HTTPS and Tor for XGBoost, and Tor and obfs4-shaped for the CNN. These rates describe this lab population.
+Both models found all Bitcoin connections in this test, with false positives on background traffic.
 
-### Identification after successive round trips
+`getdata` was harder to distinguish. It uses the same inventory-list structure as `inv`, and a short request can share a window with a larger response. Some predictions also fell in windows labeled unclassified Bitcoin, where log matching gives an incomplete picture. I cannot yet say how much each factor contributes. I label requests from their own log events, whether or not a response follows.
 
-In a separate sequential test, both models were refitted with **23 causal inputs**, excluding future windows and completed-flow statistics. The table shows precision after 1, 2 and 3 observed payload round trips, using the same **Bitcoin score threshold of 0.9** for both models. Scores accumulate only over windows already observed; results use the six evaluation runs, separate from calibration.
+## How much depended on the handshake?
 
-| Model | Payload round trips | Precision of Bitcoin predictions | Bitcoin connections found | Bitcoin connections missed | Background connections called Bitcoin |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| XGBoost | 1 | 90.20% | 221 / 237 | 16 / 237 | 24 / 59,278 |
-| XGBoost | 2 | 99.13% | 228 / 237 | 9 / 237 | 2 / 1,806 |
-| XGBoost | 3 | 99.55% | 219 / 226 | 7 / 226 | 1 / 1,707 |
-| CNN | 1 | 47.22% | 229 / 237 | 8 / 237 | 256 / 59,278 |
-| CNN | 2 | 69.94% | 228 / 237 | 9 / 237 | 98 / 1,806 |
-| CNN | 3 | 95.63% | 219 / 226 | 7 / 226 | 10 / 1,707 |
+Both models have opening measurements available when classifying later activity. To test their dependence on that information, I retrained them after removing it. Neither version receives a previous handshake prediction or a flag marking the flow as Bitcoin.
 
-Precision is the fraction of connections called Bitcoin that actually were Bitcoin. The counts show correct Bitcoin detections, missed Bitcoin connections and background connections incorrectly called Bitcoin, with eligible connections in each category as denominator. A round trip means payload in one direction followed by reverse-direction payload, excluding ACK-only packets, rather than a matched Bitcoin request/response. Each snapshot uses the first available 250 ms window after reaching at least that number of exchanges; a window can contain additional exchanges.
-
-For example, after one round trip the CNN has **47.22% precision**, not 47.22% confidence. It labels 256 of 59,278 background connections as Bitcoin: a **0.43% false-positive rate**. Because Bitcoin connections are much rarer in this population, those 256 false positives still outnumber the 229 correct Bitcoin predictions. A small false-positive rate can therefore coexist with many incorrect alerts.
-
-Only connections reaching each stage within 60 seconds enter that row. All 237 Bitcoin connections reached stages 1 and 2; 226 reached stage 3. The background population also shrinks at later stages, so higher precision does not mean every connection becomes identifiable. These causal results are separate from the offline-model tables above.
-
-## Classification with and without the observed handshake
-
-This comparison tests whether later activity remains recognizable **without access to the connection opening**. Neither model receives a flag saying “this flow was already identified as Bitcoin”, nor a previous handshake prediction. A detector that first marks a flow as Bitcoin and then classifies its messages would be a separate experiment.
-
-Both XGBoost and CNN are evaluated in two configurations:
-
-- **With opening context (34 inputs):** opening measurements, observed connection age and original whole-flow statistics remain available when classifying a later window.
-- **Without opening/history (22 inputs):** refit after discarding the first 30 seconds of every flow, including noise, and removing opening measurements, age/phase flags and original whole-flow totals. Lags, leads, rolling counts and the first retained gap per direction are rebuilt; CNN context contains retained windows only.
-
-Both configurations classify **exactly the same later targets** from the combined test. Seven classes remain; handshake is absent as a target. This tests more than removing the handshake alone: other original-history features are also excluded. Short flows can disappear, so the scores are not directly comparable with the eight-class, complete-network scores above.
+I cut the first 30 seconds from every flow, including background flows, and removed opening measurements, age flags and original whole-flow totals. Rebuilding the remaining context left 22 inputs. Both versions were evaluated on the **same later windows**.
 
 | Model | Available context | Mean class score | Activity-window accuracy |
 | --- | --- | ---: | ---: |
@@ -170,19 +119,7 @@ Both configurations classify **exactly the same later targets** from the combine
 | CNN | With opening context | 0.801 | 98.40% |
 | CNN | Without opening/history | 0.765 | 98.04% |
 
-| Later activity | Test windows | XGBoost with opening | XGBoost without opening/history | CNN with opening | CNN without opening/history |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `block` | 229 | 0.883 | 0.739 | 0.864 | 0.749 |
-| `cmpctblock` | 1,294 | 0.808 | 0.788 | 0.781 | 0.729 |
-| `inv` | 26,340 | 0.893 | 0.887 | 0.933 | 0.930 |
-| `tx` | 1,036 | 0.817 | 0.802 | 0.852 | 0.826 |
-| `getdata` | 1,225 | 0.430 | 0.415 | 0.455 | 0.442 |
-| Unclassified Bitcoin | 10,787 | 0.589 | 0.566 | 0.723 | 0.681 |
-| `other` | 354,741 | 0.99994 | 0.99969 | 0.99986 | 0.99858 |
-
-Full blocks remain in the later targets after removing the opening and history. XGBoost identifies them with precision 0.856 and recall 0.651; the CNN has precision 0.859 and recall 0.664. About one third of labeled block windows are not classified as `block`. This is an error about the **activity type**, not necessarily a failure to recognize the connection as Bitcoin.
-
-For **Bitcoin detection versus background traffic**, using those same later windows:
+For Bitcoin-versus-background detection on those later windows:
 
 | Model and inputs | Bitcoin connections found | Background connections called Bitcoin | Bitcoin windows missed | Background windows called Bitcoin |
 | --- | ---: | ---: | ---: | ---: |
@@ -191,11 +128,13 @@ For **Bitcoin detection versus background traffic**, using those same later wind
 | CNN, with opening context | 207 / 207 | 4 / 4,409 | 11 / 73,599 | 94 / 354,741 |
 | CNN, without opening/history | 207 / 207 | 31 / 4,409 | 82 / 73,599 | 970 / 354,741 |
 
-Removing opening/history reduces the mean class score from 0.774 to 0.742 for XGBoost and from 0.801 to 0.765 for the CNN. The opening helps, but later activity still provides useful signal. Both models trained without opening/history find every Bitcoin connection in this subset, but introduce false alarms, especially the CNN. More window errors and better majority-vote recall can coexist: the errors occur in different flows. This is not evidence that removing context improves detection.
+Recognition persisted after the cut, with more false positives. This makes ongoing traffic worth examining alongside the opening. The comparison also removes age and whole-flow information, and excludes flows that end before the cutoff. A protocol change to the handshake could affect subsequent traffic differently.
 
-## Which inputs matter?
+This comparison belongs to the earlier workload. I have not repeated the opening-removal experiment with the latest delayed-network models.
 
-Grouped permutation freezes the mixed models and shuffles related inputs, jointly across the CNN context. It uses **all 218,668 unambiguous activity windows in the new held-out workload**, including late full blocks. Values are decreases in mean class score on the same 0–1 scale; ± is the standard deviation over three shuffles. Larger decreases indicate greater dependence on the perturbed inputs.
+## Input importance
+
+I measured input importance by shuffling related columns together and evaluating the fixed models again, including the CNN context. The table reports the drop in macro F1 over 218,668 activity windows. The ± values are standard deviations across three shuffles.
 
 | Shuffled input group | XGBoost | CNN |
 | --- | ---: | ---: |
@@ -207,39 +146,102 @@ Grouped permutation freezes the mixed models and shuffles related inputs, jointl
 | Elapsed time and phase flags | 0.067 ± 0.016 | 0.088 ± 0.005 |
 | TCP / UDP | 0.058 ± 0.003 | 0.150 ± 0.002 |
 
-Both depend strongly on sizes/counts and whole-flow statistics. The CNN also depends strongly on burst timing; XGBoost is more sensitive to the explicitly engineered neighboring-window features. Disrupting opening inputs affects both, rather than being an XGBoost-only effect.
-
-To distinguish the elapsed-time measurement from its phase flags, I also shuffled them separately:
+The CNN depended heavily on burst timing as well as sizes/counts. XGBoost was more sensitive to the explicit neighboring-window features. Both used opening and whole-flow information. Separating relative age from its flags gave:
 
 | Time input shuffled alone | XGBoost decrease | CNN decrease |
 | --- | ---: | ---: |
 | Seconds since first observed packet | 0.046 ± 0.009 | 0.077 ± 0.008 |
 | Three age-phase flags | 0.004 ± 0.002 | 0.093 ± 0.007 |
 
-**Relative time contributes to both models; absolute timestamps are unused.** The inputs are correlated, and these decreases are neither additive nor causal. Jointly shuffling time and phases can affect a model differently from breaking their consistency individually.
+![Feature dependence in the earlier XGBoost and CNN models](../../images/bip324-ml-v2-20261124/feature-dependence.png)
 
-![Feature dependence of both mixed models, including separate elapsed-time and phase-flag tests](../../images/bip324-ml-v2-20261124/feature-dependence.png)
+TreeSHAP also ranked current-window bytes, total payload packets, relative age and completed-flow duration highly for XGBoost. The inputs are correlated, so these rankings alone cannot tell me what changing one property on the wire would achieve.
 
-[TreeSHAP](https://github.com/victorandre957/bip324-traffic-ml/tree/main/src/bip324_traffic_ml/explanation) provides an individual-input view for XGBoost. These global averages use 2,876 population-weighted examples from that same test:
+These checks describe the earlier models. The December model below still needs its own feature-importance analysis.
 
-| XGBoost input | Mean absolute SHAP contribution |
-| --- | ---: |
-| Current-window payload bytes | 0.773 |
-| Complete-flow payload packet count | 0.609 |
-| Seconds since first observed packet | 0.510 |
-| Complete-flow duration | 0.459 |
-| Previous observed window payload bytes | 0.358 |
+## Changing the network conditions
 
-SHAP contributions use raw class-score units, whereas permutation measures changes in identification score. They cannot be compared numerically. Shuffling can also create unrealistic combinations; strong dependence does not prove that the feature is indispensable after retraining or that changing it on the wire will hide traffic.
+The earlier lab applied delays to Bitcoin nodes without applying the same policy to background applications. That could provide a shortcut for classification. I tested fresh traffic with delays on both.
 
-## What this means for traffic hiding
+A small timestamp perturbation first showed that predictions were sensitive to timing. For the subsequent captures, [`tc netem`](https://man7.org/linux/man-pages/man8/tc-netem.8.html) applied delays while the applications ran, allowing TCP to react.
 
-The results support two separate findings: **Bitcoin connections are highly detectable in this lab**, and **several later activity classes remain recognizable without observing the opening**. Encryption hides contents while recurring sizes, directional exchanges and timing still provide statistical evidence. SSeparating getdata from traffic windows without a specific activity label remains substantially less reliable than identifying inv, full blocks or transactions.
+- Every Bitcoin and background application pod receives an independently chosen **5–150 ms base egress delay**, using the same distribution regardless of application.
+- Each pod's jitter is 10–25% of that base, with 25% correlation. A FIFO child queue preserves packet order. Parameters are recorded and checked before capture.
+- No bandwidth cap or random loss is explicitly configured in this profile. The finite queues and shared host still impose their own limits.
+- New-block intervals remain 120–180 seconds. Transaction senders have independent clocks with varying positive rates; historical block requests vary in number and timing. Transactions, requests and block relay overlap rather than taking turns in message-specific phases.
 
-Consequently, **handshake-only defenses should not be assumed sufficient**. The retained representation lets both models recognize established Bitcoin connections and later activities. Countermeasure research should also test the sizes, timing and directional patterns of ongoing traffic, with realistic background connections and explicit false-alarm measurements.
+All applications share one cluster and its host resources. The delay distribution is synthetic, with no bandwidth distribution calibrated against mainnet. The sniffer observes the whole lab bridge.
 
-This experiment removes observations/features; it does not modify the protocol on the wire. A real protocol change can affect subsequent traffic too. Establishing whether a particular defense works requires new captures and retraining/evaluation against that defense.
+On the first shared-delay capture, the old XGBoost still found all Bitcoin connections but flagged **334 of 3,286 background connections** as Bitcoin. The CNN flagged 127. The low false-positive rates from the earlier test did not carry over.
 
-## Limits of this analysis
+I also tried fewer XGBoost trees and stronger regularization. On the same reduced training sample, neither beat the original settings in validation.
 
-These conclusions apply to the controlled workloads measured here. Shared implementations, generated background traffic, correlated windows and one training seed per condition remain limitations of this campaign. Activity labels approximate log events in time windows; the unclassified Bitcoin category does not identify a specific message type.
+### Adding the varied traffic to training
+
+I then mixed new training captures with the earlier workloads, retaining IBD and established-node traffic. All new captures used the same generator, with **whole captures** assigned to training, validation or test. Parameters were selected on validation data before evaluating the test set. This update retrained **only XGBoost**.
+
+| December model partition | Activity-labeled windows | Flows contributing targets |
+| --- | ---: | ---: |
+| Fitting, previous + varied-delay workloads | 2,354,227 | 414,758 |
+| Historical test | 602,004 | 114,511 |
+| New varied-delay test | 151,443 | 8,960 |
+
+The 400-round/depth-5 configuration won validation. Both checkpoints were then evaluated on the **same held-out traffic with varied delays**.
+
+| Result | Earlier XGBoost | Retrained XGBoost |
+| --- | ---: | ---: |
+| Bitcoin connections found | 29 / 29 | 29 / 29 |
+| Background connections called Bitcoin | 737 / 8,931 | 37 / 8,931 |
+| Background-connection false-positive rate | 8.25% | 0.41% |
+| Precision of Bitcoin connection alerts | 3.79% | 43.94% |
+| Bitcoin windows missed | 0 / 13,696 | 1 / 13,696 |
+| Background windows called Bitcoin | 16,316 / 144,060 | 576 / 144,060 |
+| Mean activity score | 0.319 | 0.630 |
+
+Connection results use majority votes over scored windows. Binary evaluation includes mixed-activity windows with known transport. Activity scoring excludes them.
+
+| Activity | Test windows | Earlier XGBoost score | Retrained XGBoost score |
+| --- | ---: | ---: | ---: |
+| `handshake` | 14 | 0.038 | 0.215 |
+| `inv` | 5,166 | 0.671 | 0.873 |
+| `cmpctblock` | 139 | 0.085 | 0.769 |
+| `tx` | 234 | 0.081 | 0.608 |
+| `block` | 113 | 0.226 | 0.612 |
+| `getdata` | 383 | 0.342 | 0.547 |
+| Unclassified Bitcoin | 1,334 | 0.169 | 0.414 |
+| `other` | 144,060 | 0.940 | 0.998 |
+
+False-positive connections fell by about **95%** on this test. Both versions of XGBoost found all 29 Bitcoin connections. The updated model still produced 37 false alerts, giving connection-alert precision of 43.94%.
+
+Only **7 of 14** handshake windows were classified as handshake, despite all Bitcoin connections being detected. Recognition of a connection and classification of its activity have different error rates; this handshake sample is also small.
+
+On the earlier test, the updated model found **329/331** Bitcoin connections with **4/114,180** background false positives, versus **331/331** and **2/114,180** before. Macro F1 changed from **0.787 to 0.781**. The training pool and seed changed too, so this comparison does not isolate the effect of adding delay examples.
+
+## Sequential classification
+
+Before the delay update, I refitted both architectures using **23 inputs available at prediction time**, accumulating a Bitcoin score over observed windows. These results use a decision threshold of 0.9.
+
+For this comparison, all three stages use the **same 226 Bitcoin and 1,707 background connections**: those that reached at least three payload round trips within the 60-second observation limit. Each prediction uses only the prefix available at that stage.
+
+| Model | Payload round trips | Precision of Bitcoin predictions | Bitcoin connections found | Bitcoin connections missed | Background connections called Bitcoin |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| XGBoost | 1 | 95.89% | 210 / 226 | 16 / 226 | 9 / 1,707 |
+| XGBoost | 2 | 99.09% | 217 / 226 | 9 / 226 | 2 / 1,707 |
+| XGBoost | 3 | 99.55% | 219 / 226 | 7 / 226 | 1 / 1,707 |
+| CNN | 1 | 55.61% | 218 / 226 | 8 / 226 | 174 / 1,707 |
+| CNN | 2 | 69.77% | 217 / 226 | 9 / 226 | 94 / 1,707 |
+| CNN | 3 | 95.63% | 219 / 226 | 7 / 226 | 10 / 1,707 |
+
+A round trip here is payload in one direction followed by reverse-direction payload, excluding ACK-only packets. It does not match Bitcoin requests to responses. Predictions are made after a 250 ms window closes, so a prefix may already contain more exchanges than the indicated minimum. Precision is the fraction of Bitcoin predictions that are correct, not model confidence.
+
+The complete evaluation pool had 237 Bitcoin and 60,047 background connections. Selecting those that reached stage three excludes **11 Bitcoin and 58,340 background connections**. The table shows how predictions change on a fixed subset; it does not measure detection across the full pool. Its much higher share of Bitcoin connections also affects precision. The subset is selected retrospectively, while each score uses only traffic already observed. Rows are separate snapshots, not a policy that stops on its first positive decision.
+
+These are **earlier-workload results**. I have not validated early decisions on the new delayed-network workload.
+
+## Conclusions
+
+**In this lab, encrypted Bitcoin traffic remained identifiable from sizes, timing and direction, without IP or port values as model inputs.** The models also distinguished several activities within connections. Removing the opening and its context did not eliminate recognition of later traffic: the observable signal extends beyond the handshake. That means traffic-hiding experiments need to evaluate ongoing exchanges as well as the opening.
+
+**Training with varied delays recovered much of the lost performance.** XGBoost found all 29 Bitcoin connections in the new test, while background false positives fell from 737 to 37 after retraining. Identifying the specific activity remained harder than recognizing the connection as Bitcoin. Within the tested conditions, delays alone did not hide Bitcoin traffic from a model trained on those conditions, even when message classification was less reliable. This suggests that changing delays alone is unlikely to solve the traffic-identification problem completely.
+
+**Randomizing listening ports removes a direct shortcut: filtering connections by Bitcoin's default port. It does not, by itself, prevent identification through more advanced traffic analysis.** The size, timing and direction patterns used here remain available on other ports. In a separate check, changing port metadata left both models' predictions unchanged because port values are excluded from their inputs. This was an input check, not a new network capture of the [port-randomization PR](https://github.com/victorandre957/bitcoin/pull/2), and is not included in the tables above.
